@@ -625,7 +625,7 @@ void handleEnrollmentPacket(const R503Packet &packet) {
     if (enrollmentStep >= 1 && enrollmentStep <= 12) {
       enrollmentStatus = "capturing";
       drawEnrollScreen();
-      if ((enrollmentStep % 2) == 1) beep(1200, 35);
+      if ((enrollmentStep % 2) == 0) beep(1200, 55);
     }
 
     if (enrollmentStep == 0x0F) {
