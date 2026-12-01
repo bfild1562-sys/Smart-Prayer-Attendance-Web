@@ -1,6 +1,6 @@
 # Smart Prayer Attendance — Web Edition V1
 
-A new ESP32-first project for local fingerprint attendance. The ESP32 creates its own Wi-Fi network and serves a webpage directly. Fingerprint templates stay inside the R503 Pro sensor; student information and attendance CSV logs are saved to the microSD card.
+A new ESP32-first project for local fingerprint attendance. The ESP32 creates its own Wi-Fi network and serves a webpage embedded directly in firmware flash. Fingerprint templates stay inside the R503 Pro sensor; student information and attendance CSV logs are saved to the microSD card. **You do not need to copy or update webpage files on the SD card after firmware builds.**
 
 **This is not an Android APK and does not use Railway, cloud sync, or an internet server.**
 
@@ -78,9 +78,7 @@ PlatformIO is the supported build workflow for this source package. The firmware
 ## Prepare the SD card
 
 1. Format the 8 GB card as FAT32.
-2. Create a folder named `www` in the card's root directory.
-3. Copy this project's `web/index.html` into that folder so the SD path is `/www/index.html`.
-4. Insert the card before powering the ESP32.
+2. Insert the card before powering the ESP32. No `www` folder or webpage copy is required; the dashboard is embedded in the firmware image.
 
 After first boot, the firmware creates these files:
 
@@ -125,6 +123,7 @@ SmartPrayer-Web-V1/
 ├── firmware/
 │   └── SmartPrayerV1/
 │       ├── platformio.ini
+│       ├── embed_web.py
 │       └── src/
 │           └── main.cpp
 └── web/
@@ -140,8 +139,8 @@ The firmware uses the R503/R503-M22 User Manual V1.4 automatic enrolment (`0x31`
 
 ## Build a single flash-ready `.bin` with GitHub Actions
 
-This repository includes `.github/workflows/build-firmware.yml`. After the project is pushed to GitHub, the workflow automatically compiles the ESP32 firmware when firmware files change. It also supports manual runs from **Actions → Build ESP32 firmware → Run workflow**.
+This repository includes `.github/workflows/build-firmware.yml`. After the project is pushed to GitHub, the workflow automatically compiles the ESP32 firmware when firmware files or the webpage change. It also supports manual runs from **Actions → Build ESP32 firmware → Run workflow**.
 
 When the workflow succeeds, open the run and download the artifact named `SmartPrayer-Web-V1-flash-ready`. It contains `SmartPrayer-Web-V1-merged.bin`, a merged ESP32 image with bootloader, partition table, Arduino `boot_app0`, and application at their standard ESP32 flash offsets. It is intended to be flashed from address `0x0` with a compatible ESP32 web flasher. Use the firmware for the ESP32 DevKit V1 / `esp32dev` target only.
 
-The source package has not yet been compiled in this environment because PlatformIO and the ESP32 toolchain are not installed here and package downloads are unavailable. A successful GitHub Actions run is required before treating the resulting binary as build-verified. The web dashboard file must also be copied to the SD card as `/www/index.html`; it is not embedded in the firmware binary.
+Every firmware build runs `embed_web.py`, which reads the repository's `web/index.html` and generates a flash-resident C++ header before compilation. Changes to `web/index.html` automatically trigger the GitHub Actions build and are included in the next merged `.bin`. The SD card is used only for student mappings and attendance CSV data; leave those files in place when updating firmware.
