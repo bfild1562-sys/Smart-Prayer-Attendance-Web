@@ -15,7 +15,7 @@ A new ESP32-first project for local fingerprint attendance. The ESP32 creates it
 - Student-to-fingerprint-slot mapping saved to `/students.csv`.
 - Webpage shows device health, recent attendance, registered students, and CSV export.
 - Browser-to-RTC clock synchronization for the school's local time.
-- The TFT result screen stays visible for two seconds. The firmware waits for the finger to be removed before it starts the next scan, preventing repeat marks from one long touch.
+- The TFT result screen stays visible for two seconds. The firmware waits for the finger to be removed before starting another scan, preventing repeat marks from one long touch. A registration request pauses the continuous attendance scan, waits for a clear sensor, then starts the next enrolment. Finger-clear probes retry if an R503 response is lost.
 - A documented R503 soft-reset command is sent after a scan timeout as a recovery attempt.
 
 ## Important V1 hardware limit
