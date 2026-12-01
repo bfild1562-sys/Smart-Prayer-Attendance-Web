@@ -1,0 +1,1107 @@
+/*
+  Smart Prayer Attendance - Web Edition V1
+  ESP32 DevKit V1 + R503 Pro + ST7735 TFT + SPI microSD + DS3231 RTC
+
+  R503 native AutoEnroll (0x31) performs the sensor's six-image enrollment.
+  R503 native AutoIdentify (0x32) performs fingerprint search.
+
+  The ESP32 creates its own Wi-Fi access point. No APK, cloud server,
+  Railway service, or internet connection is required.
+
+  IMPORTANT:
+  - Set the TFT and RTC pins below to match your actual wiring.
+  - R503 AutoEnroll/AutoIdentify IDs are limited to 0..199 by the
+    documented R503 command format. This V1 intentionally uses that range.
+  - The sensor stores fingerprint templates internally. The SD card stores
+    student-to-template mapping and attendance CSV logs.
+*/
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <SPI.h>
+#include <SD.h>
+#include <Wire.h>
+#include <RTClib.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7735.h>
+#include <ArduinoJson.h>
+#include <vector>
+
+// -----------------------------------------------------------------------------
+// USER CONFIGURATION
+// -----------------------------------------------------------------------------
+
+// R503 UART: Sensor TX (yellow) -> ESP32 RX, sensor RX (brown) -> ESP32 TX
+static constexpr int R503_RX_PIN = 16;
+static constexpr int R503_TX_PIN = 17;
+static constexpr uint32_t R503_BAUD = 57600;
+
+// Shared SPI bus for ST7735 TFT and microSD
+static constexpr int SPI_SCK_PIN  = 18;
+static constexpr int SPI_MISO_PIN = 19;
+static constexpr int SPI_MOSI_PIN = 23;
+static constexpr int SD_CS_PIN    = 5;
+
+// These TFT control pins were not included in the supplied wiring list.
+// Wire the TFT to these pins, or change the values to match your wiring.
+static constexpr int TFT_CS_PIN  = 27;
+static constexpr int TFT_DC_PIN  = 26;
+static constexpr int TFT_RST_PIN = 33;
+
+// DS3231 RTC defaults (I2C). Change if your RTC is wired differently.
+static constexpr int RTC_SDA_PIN = 21;
+static constexpr int RTC_SCL_PIN = 22;
+
+static constexpr int BUZZER_PIN = 25;
+
+// Change this password before using the device in a public place.
+static const char *AP_SSID = "SmartPrayer-Device";
+static const char *AP_PASSWORD = "ChangeThis26";  // WPA2 password, minimum 8 characters
+
+static constexpr uint8_t R503_AUTO_ASSIGN_ID = 0xC8;
+static constexpr uint16_t R503_V1_MAX_ID = 199;
+static constexpr uint32_t ENROLL_TIMEOUT_MS = 120000;
+static constexpr uint32_t IDENTIFY_TIMEOUT_MS = 14000;
+
+// -----------------------------------------------------------------------------
+// GLOBAL OBJECTS AND STATE
+// -----------------------------------------------------------------------------
+
+HardwareSerial FingerSerial(1);
+WebServer server(80);
+RTC_DS3231 rtc;
+Adafruit_ST7735 tft(TFT_CS_PIN, TFT_DC_PIN, TFT_RST_PIN);
+
+bool sdReady = false;
+bool rtcReady = false;
+bool sensorReady = false;
+bool identifyActive = false;
+bool waitForFingerRemoval = false;
+bool removalProbePending = false;
+bool enrollmentActive = false;
+bool resultScreenActive = false;
+
+uint32_t identifyStartedAt = 0;
+uint32_t nextIdentifyAt = 0;
+uint32_t nextRemovalProbeAt = 0;
+uint32_t lastSensorPacketAt = 0;
+uint32_t enrollStartedAt = 0;
+uint32_t resultScreenUntil = 0;
+uint32_t lastUiRefreshAt = 0;
+
+uint8_t enrollmentStep = 0;
+uint8_t enrollmentSlot = 0xFF;
+String enrollmentStudentId;
+String enrollmentStudentName;
+String enrollmentStatus = "idle";
+String lastEventText = "Ready";
+String lastEventType = "info";
+uint16_t lastMatchScore = 0;
+uint16_t cachedStudentCount = 0;
+
+struct R503Packet {
+  uint8_t pid = 0;
+  uint16_t length = 0;
+  uint8_t payload[72];
+  uint8_t payloadLength = 0;
+};
+
+struct StudentRecord {
+  String studentId;
+  String name;
+  uint16_t slot = 0;
+  String createdAt;
+};
+
+// -----------------------------------------------------------------------------
+// GENERAL HELPERS
+// -----------------------------------------------------------------------------
+
+String jsonEscape(const String &input) {
+  String out;
+  out.reserve(input.length() + 8);
+  for (size_t i = 0; i < input.length(); i++) {
+    char c = input[i];
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += c;
+    } else if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else if ((uint8_t)c >= 0x20) {
+      out += c;
+    }
+  }
+  return out;
+}
+
+String csvEscape(const String &value) {
+  String out = "\"";
+  for (size_t i = 0; i < value.length(); i++) {
+    if (value[i] == '"') out += '"';
+    out += value[i];
+  }
+  out += '"';
+  return out;
+}
+
+std::vector<String> parseCsvLine(const String &line) {
+  std::vector<String> fields;
+  String field;
+  bool quoted = false;
+  for (size_t i = 0; i < line.length(); i++) {
+    char c = line[i];
+    if (c == '"') {
+      if (quoted && i + 1 < line.length() && line[i + 1] == '"') {
+        field += '"';
+        i++;
+      } else {
+        quoted = !quoted;
+      }
+    } else if (c == ',' && !quoted) {
+      fields.push_back(field);
+      field = "";
+    } else {
+      field += c;
+    }
+  }
+  fields.push_back(field);
+  return fields;
+}
+
+String dateTimeString() {
+  if (!rtcReady) return "RTC_NOT_SET";
+  DateTime now = rtc.now();
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+           now.year(), now.month(), now.day(), now.hour(), now.minute(), now.second());
+  return String(buf);
+}
+
+String dateString() {
+  if (!rtcReady) return "";
+  DateTime now = rtc.now();
+  char buf[12];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d", now.year(), now.month(), now.day());
+  return String(buf);
+}
+
+String cleanText(String value, size_t maxLength) {
+  value.trim();
+  value.replace("\r", " ");
+  value.replace("\n", " ");
+  if (value.length() > maxLength) value = value.substring(0, maxLength);
+  return value;
+}
+
+void beep(uint16_t frequency, uint16_t durationMs) {
+  tone(BUZZER_PIN, frequency, durationMs);
+}
+
+void beepSuccess() {
+  beep(1900, 90);
+  delay(35);
+  beep(2500, 110);
+}
+
+void beepError() {
+  beep(500, 220);
+}
+
+void sendJson(int statusCode, JsonDocument &doc) {
+  String body;
+  serializeJson(doc, body);
+  server.send(statusCode, "application/json; charset=utf-8", body);
+}
+
+// -----------------------------------------------------------------------------
+// TFT DISPLAY
+// -----------------------------------------------------------------------------
+
+void drawHomeScreen() {
+  if (resultScreenActive) return;
+  tft.fillScreen(ST77XX_BLACK);
+  tft.setTextWrap(false);
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setTextSize(2);
+  tft.setCursor(7, 7);
+  tft.print("SMART PRAYER");
+  tft.drawFastHLine(6, 30, 148, ST77XX_GREEN);
+
+  tft.setTextSize(1);
+  tft.setCursor(8, 40);
+  tft.setTextColor(sensorReady ? ST77XX_GREEN : ST77XX_RED);
+  tft.print("R503: "); tft.print(sensorReady ? "CONNECTED" : "NOT READY");
+
+  tft.setCursor(8, 55);
+  tft.setTextColor(sdReady ? ST77XX_GREEN : ST77XX_RED);
+  tft.print("SD:   "); tft.print(sdReady ? "READY" : "ERROR");
+
+  tft.setCursor(8, 70);
+  tft.setTextColor(rtcReady ? ST77XX_GREEN : ST77XX_YELLOW);
+  tft.print("RTC:  "); tft.print(rtcReady ? "READY" : "CHECK TIME");
+
+  tft.setTextColor(ST77XX_CYAN);
+  tft.setCursor(8, 87);
+  tft.print("WiFi: "); tft.print(AP_SSID);
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setCursor(8, 101);
+  tft.print("Open: 192.168.4.1");
+  tft.setTextColor(ST77XX_YELLOW);
+  tft.setCursor(8, 116);
+  tft.print(lastEventText.substring(0, 23));
+}
+
+void drawResultScreen(bool success, const String &line1, const String &line2) {
+  resultScreenActive = true;
+  resultScreenUntil = millis() + 2000;
+  tft.fillScreen(success ? ST77XX_GREEN : ST77XX_RED);
+  tft.setTextWrap(false);
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setTextSize(2);
+  tft.setCursor(10, 25);
+  tft.print(success ? "ACCEPTED" : "NOT FOUND");
+  tft.drawFastHLine(10, 52, 140, ST77XX_WHITE);
+  tft.setTextSize(2);
+  tft.setCursor(10, 66);
+  tft.print(line1.substring(0, 17));
+  tft.setTextSize(1);
+  tft.setCursor(10, 96);
+  tft.print(line2.substring(0, 24));
+}
+
+void drawEnrollScreen() {
+  resultScreenActive = false;
+  tft.fillScreen(ST77XX_BLUE);
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setTextWrap(false);
+  tft.setTextSize(2);
+  tft.setCursor(9, 15);
+  tft.print("REGISTER");
+  tft.drawFastHLine(8, 42, 144, ST77XX_WHITE);
+  tft.setTextSize(1);
+  tft.setCursor(9, 55);
+  tft.print(enrollmentStudentId);
+  tft.setCursor(9, 72);
+  tft.print(enrollmentStudentName.substring(0, 23));
+  tft.setTextSize(2);
+  tft.setCursor(9, 99);
+  tft.print("STEP ");
+  tft.print(min((uint8_t)6, (uint8_t)((enrollmentStep + 1) / 2)));
+  tft.print("/6");
+}
+
+// -----------------------------------------------------------------------------
+// R503 PACKET PROTOCOL
+// -----------------------------------------------------------------------------
+
+void drainSensorUart() {
+  while (FingerSerial.available()) FingerSerial.read();
+}
+
+bool sendR503Command(uint8_t instruction, const uint8_t *params, uint8_t paramCount) {
+  const uint16_t packetLength = (uint16_t)paramCount + 3; // instruction + params + checksum
+  uint8_t packet[32];
+  if (paramCount > 24) return false;
+
+  size_t pos = 0;
+  packet[pos++] = 0xEF;
+  packet[pos++] = 0x01;
+  packet[pos++] = 0xFF;
+  packet[pos++] = 0xFF;
+  packet[pos++] = 0xFF;
+  packet[pos++] = 0xFF;
+  packet[pos++] = 0x01; // command packet
+  packet[pos++] = (packetLength >> 8) & 0xFF;
+  packet[pos++] = packetLength & 0xFF;
+  packet[pos++] = instruction;
+
+  uint16_t checksum = 0x01 + (packetLength >> 8) + (packetLength & 0xFF) + instruction;
+  for (uint8_t i = 0; i < paramCount; i++) {
+    packet[pos++] = params[i];
+    checksum += params[i];
+  }
+  packet[pos++] = (checksum >> 8) & 0xFF;
+  packet[pos++] = checksum & 0xFF;
+  FingerSerial.write(packet, pos);
+  FingerSerial.flush();
+  return true;
+}
+
+bool sendR503Command(uint8_t instruction) {
+  return sendR503Command(instruction, nullptr, 0);
+}
+
+bool pollR503Packet(R503Packet &out) {
+  static uint8_t buffer[96];
+  static size_t used = 0;
+  static size_t totalNeeded = 0;
+  static uint32_t lastByteAt = 0;
+
+  if (used > 0 && millis() - lastByteAt > 900) {
+    used = 0;
+    totalNeeded = 0;
+  }
+
+  while (FingerSerial.available()) {
+    uint8_t b = FingerSerial.read();
+    lastByteAt = millis();
+
+    if (used == 0) {
+      if (b != 0xEF) continue;
+      buffer[used++] = b;
+      continue;
+    }
+    if (used == 1) {
+      if (b != 0x01) {
+        used = 0;
+        continue;
+      }
+      buffer[used++] = b;
+      continue;
+    }
+
+    if (used >= sizeof(buffer)) {
+      used = 0;
+      totalNeeded = 0;
+      continue;
+    }
+    buffer[used++] = b;
+
+    // Header(2) + address(4) + PID(1) + length(2) = 9 bytes.
+    if (used == 9) {
+      uint16_t packetLength = ((uint16_t)buffer[7] << 8) | buffer[8];
+      if (packetLength < 2 || packetLength > 72) {
+        used = 0;
+        totalNeeded = 0;
+        continue;
+      }
+      totalNeeded = 9 + packetLength;
+    }
+
+    if (totalNeeded > 0 && used >= totalNeeded) {
+      uint16_t packetLength = ((uint16_t)buffer[7] << 8) | buffer[8];
+      uint16_t calc = 0;
+      for (size_t i = 6; i < totalNeeded - 2; i++) calc += buffer[i];
+      uint16_t received = ((uint16_t)buffer[totalNeeded - 2] << 8) | buffer[totalNeeded - 1];
+
+      out.pid = buffer[6];
+      out.length = packetLength;
+      out.payloadLength = packetLength - 2;
+      if (out.payloadLength > sizeof(out.payload)) out.payloadLength = sizeof(out.payload);
+      for (uint8_t i = 0; i < out.payloadLength; i++) out.payload[i] = buffer[9 + i];
+
+      used = 0;
+      totalNeeded = 0;
+      if (calc != received) return false;
+      return out.pid == 0x07;
+    }
+  }
+  return false;
+}
+
+void startEnrollmentCommand() {
+  // 0xC8 requests automatic allocation to the next free template location.
+  // Config1=0: do not overwrite; Config2=0: reject duplicate fingers;
+  // Config3=1: return progress for each of the six captures;
+  // Config4=1: ask the person to lift the finger between captures.
+  const uint8_t params[] = {R503_AUTO_ASSIGN_ID, 0, 0, 1, 1};
+  drainSensorUart();
+  sendR503Command(0x31, params, sizeof(params));
+  enrollmentActive = true;
+  enrollStartedAt = millis();
+  enrollmentStep = 0;
+  enrollmentSlot = 0xFF;
+  enrollmentStatus = "waiting_for_finger";
+  lastSensorPacketAt = millis();
+  drawEnrollScreen();
+}
+
+void startIdentifyCommand() {
+  // Security level 5 (lowest FAR), start at template 0, search 200 slots,
+  // return critical-step notifications, stop after one unsuccessful search.
+  const uint8_t params[] = {5, 0, 200, 1, 1};
+  drainSensorUart();
+  sendR503Command(0x32, params, sizeof(params));
+  identifyActive = true;
+  identifyStartedAt = millis();
+  lastSensorPacketAt = millis();
+}
+
+void beginFingerRemovalWait() {
+  identifyActive = false;
+  waitForFingerRemoval = true;
+  removalProbePending = false;
+  nextRemovalProbeAt = millis() + 180;
+}
+
+// -----------------------------------------------------------------------------
+// SD CARD STUDENT AND ATTENDANCE STORAGE
+// -----------------------------------------------------------------------------
+
+bool ensureCsvHeaders() {
+  if (!sdReady) return false;
+  if (!SD.exists("/students.csv")) {
+    File f = SD.open("/students.csv", FILE_WRITE);
+    if (!f) return false;
+    f.println("student_id,name,template_slot,created_at");
+    f.close();
+  }
+  if (!SD.exists("/attendance.csv")) {
+    File f = SD.open("/attendance.csv", FILE_WRITE);
+    if (!f) return false;
+    f.println("timestamp,student_id,name,template_slot,match_score,result");
+    f.close();
+  }
+  return true;
+}
+
+int countStudents() {
+  if (!sdReady || !SD.exists("/students.csv")) return 0;
+  File f = SD.open("/students.csv", FILE_READ);
+  if (!f) return 0;
+  int count = 0;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() && !line.startsWith("student_id,")) count++;
+  }
+  f.close();
+  return count;
+}
+
+bool findStudentById(const String &studentId) {
+  if (!sdReady || !SD.exists("/students.csv")) return false;
+  File f = SD.open("/students.csv", FILE_READ);
+  if (!f) return false;
+  bool found = false;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (!line.length() || line.startsWith("student_id,")) continue;
+    std::vector<String> row = parseCsvLine(line);
+    if (row.size() >= 1 && row[0] == studentId) {
+      found = true;
+      break;
+    }
+  }
+  f.close();
+  return found;
+}
+
+bool findStudentBySlot(uint16_t slot, StudentRecord &student) {
+  if (!sdReady || !SD.exists("/students.csv")) return false;
+  File f = SD.open("/students.csv", FILE_READ);
+  if (!f) return false;
+  bool found = false;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (!line.length() || line.startsWith("student_id,")) continue;
+    std::vector<String> row = parseCsvLine(line);
+    if (row.size() < 4) continue;
+    if ((uint16_t)row[2].toInt() == slot) {
+      student.studentId = row[0];
+      student.name = row[1];
+      student.slot = slot;
+      student.createdAt = row[3];
+      found = true;
+      break;
+    }
+  }
+  f.close();
+  return found;
+}
+
+bool appendStudent(const String &studentId, const String &name, uint16_t slot) {
+  if (!sdReady || !rtcReady) return false;
+  // A changed/cleared sensor can start allocating from slot 0 again. Never
+  // create a second student mapping for a slot already present on this SD card.
+  StudentRecord existing;
+  if (findStudentBySlot(slot, existing)) return false;
+  File f = SD.open("/students.csv", FILE_APPEND);
+  if (!f) return false;
+  f.println(csvEscape(studentId) + "," + csvEscape(name) + "," + String(slot) + "," + csvEscape(dateTimeString()));
+  f.flush();
+  f.close();
+  cachedStudentCount++;
+  return true;
+}
+
+bool appendAttendance(const String &studentId, const String &name, uint16_t slot,
+                      uint16_t score, const String &result) {
+  if (!sdReady || !rtcReady) return false;
+  File f = SD.open("/attendance.csv", FILE_APPEND);
+  if (!f) return false;
+  f.println(csvEscape(dateTimeString()) + "," + csvEscape(studentId) + "," +
+            csvEscape(name) + "," + String(slot) + "," + String(score) + "," + csvEscape(result));
+  f.flush();
+  f.close();
+  return true;
+}
+
+void deleteSensorTemplate(uint16_t slot) {
+  const uint8_t params[] = {
+    (uint8_t)((slot >> 8) & 0xFF), (uint8_t)(slot & 0xFF),
+    0x00, 0x01
+  };
+  sendR503Command(0x0C, params, sizeof(params));
+}
+
+// -----------------------------------------------------------------------------
+// SENSOR EVENT HANDLING
+// -----------------------------------------------------------------------------
+
+void setLastEvent(const String &message, const String &type) {
+  lastEventText = message;
+  lastEventType = type;
+  lastUiRefreshAt = millis();
+}
+
+void handleEnrollmentPacket(const R503Packet &packet) {
+  if (packet.payloadLength < 1) return;
+  uint8_t confirmation = packet.payload[0];
+  lastSensorPacketAt = millis();
+
+  if (confirmation != 0x00) {
+    enrollmentActive = false;
+    enrollmentStatus = "failed";
+    String message = "Enrollment failed (sensor 0x" + String(confirmation, HEX) + ")";
+    setLastEvent(message, "error");
+    beepError();
+    drawResultScreen(false, "ENROLL FAILED", "Check finger / sensor");
+    beginFingerRemovalWait();
+    return;
+  }
+
+  if (packet.payloadLength >= 3) {
+    enrollmentStep = packet.payload[1];
+    enrollmentSlot = packet.payload[2];
+    if (enrollmentStep >= 1 && enrollmentStep <= 12) {
+      enrollmentStatus = "capturing";
+      drawEnrollScreen();
+      if ((enrollmentStep % 2) == 1) beep(1200, 35);
+    }
+
+    if (enrollmentStep == 0x0F) {
+      enrollmentActive = false;
+      uint16_t actualSlot = enrollmentSlot;
+      if (actualSlot > R503_V1_MAX_ID) {
+        enrollmentStatus = "failed";
+        setLastEvent("Sensor returned unsupported template ID", "error");
+        beepError();
+        drawResultScreen(false, "BAD TEMPLATE ID", "Enrollment rejected");
+        beginFingerRemovalWait();
+        return;
+      }
+
+      if (appendStudent(enrollmentStudentId, enrollmentStudentName, actualSlot)) {
+        enrollmentStatus = "complete";
+        setLastEvent("Registered " + enrollmentStudentId, "success");
+        beepSuccess();
+        drawResultScreen(true, enrollmentStudentId, enrollmentStudentName);
+        beginFingerRemovalWait();
+      } else {
+        // Prevent an unindexed sensor template from being left behind.
+        deleteSensorTemplate(actualSlot);
+        enrollmentStatus = "failed";
+        setLastEvent("SD write failed; template rollback requested", "error");
+        beepError();
+        drawResultScreen(false, "SD WRITE FAILED", "Template rollback sent");
+        beginFingerRemovalWait();
+      }
+    }
+  }
+}
+
+void handleIdentifyPacket(const R503Packet &packet) {
+  if (packet.payloadLength < 1) return;
+  uint8_t confirmation = packet.payload[0];
+  lastSensorPacketAt = millis();
+
+  // With Config1=1, steps 1 and 2 are progress events. Step 3 is the result.
+  if (confirmation == 0x00 && packet.payloadLength >= 6) {
+    uint8_t step = packet.payload[1];
+    if (step != 3) return;
+    uint16_t slot = ((uint16_t)packet.payload[2] << 8) | packet.payload[3];
+    uint16_t score = ((uint16_t)packet.payload[4] << 8) | packet.payload[5];
+    lastMatchScore = score;
+    identifyActive = false;
+
+    StudentRecord student;
+    if (findStudentBySlot(slot, student)) {
+      bool saved = appendAttendance(student.studentId, student.name, slot, score, "MATCHED");
+      String title = student.studentId;
+      String subtitle = student.name;
+      setLastEvent(saved ? "Attendance saved: " + student.studentId : "SD attendance write failed", saved ? "success" : "error");
+      if (saved) beepSuccess(); else beepError();
+      drawResultScreen(saved, title, subtitle);
+    } else {
+      appendAttendance("UNMAPPED", "Unknown template", slot, score, "UNMAPPED");
+      setLastEvent("Unmapped sensor template " + String(slot), "warning");
+      beepError();
+      drawResultScreen(false, "UNKNOWN SLOT " + String(slot), "No student record on SD");
+    }
+    beginFingerRemovalWait();
+    return;
+  }
+
+  if (confirmation == 0x09) { // fingerprint not found
+    identifyActive = false;
+    setLastEvent("Fingerprint not registered", "warning");
+    beepError();
+    drawResultScreen(false, "NOT REGISTERED", "Please register first");
+    beginFingerRemovalWait();
+    return;
+  }
+
+  if (confirmation == 0x24 || confirmation == 0x22) { // empty library/template
+    identifyActive = false;
+    setLastEvent("No enrolled templates found in sensor", "warning");
+    beginFingerRemovalWait();
+    return;
+  }
+
+  if (confirmation == 0x26) { // sensor's own timeout
+    identifyActive = false;
+    nextIdentifyAt = millis() + 250;
+    return;
+  }
+
+  if (confirmation != 0x00) {
+    identifyActive = false;
+    nextIdentifyAt = millis() + 900;
+    setLastEvent("R503 identify error 0x" + String(confirmation, HEX), "error");
+  }
+}
+
+void processSensor() {
+  R503Packet packet;
+  if (pollR503Packet(packet)) {
+    if (enrollmentActive) {
+      handleEnrollmentPacket(packet);
+    } else if (identifyActive) {
+      handleIdentifyPacket(packet);
+    } else if (waitForFingerRemoval && removalProbePending) {
+      removalProbePending = false;
+      uint8_t code = packet.payloadLength ? packet.payload[0] : 0xFF;
+      if (code == 0x02) { // 0x02 = no finger on the sensor
+        waitForFingerRemoval = false;
+        nextIdentifyAt = millis() + 300;
+        setLastEvent("Ready for next student", "info");
+      } else {
+        nextRemovalProbeAt = millis() + 220;
+      }
+    }
+  }
+
+  if (enrollmentActive && millis() - enrollStartedAt > ENROLL_TIMEOUT_MS) {
+    sendR503Command(0x30); // cancel
+    enrollmentActive = false;
+    enrollmentStatus = "timeout";
+    setLastEvent("Enrollment timed out", "error");
+    beepError();
+    drawResultScreen(false, "TIME OUT", "Start enrollment again");
+    beginFingerRemovalWait();
+  }
+
+  if (identifyActive && millis() - identifyStartedAt > IDENTIFY_TIMEOUT_MS) {
+    identifyActive = false;
+    sendR503Command(0x3D); // documented R503 soft-reset command
+    nextIdentifyAt = millis() + 1200;
+    setLastEvent("R503 timeout; soft reset sent", "warning");
+    sensorReady = false;
+  }
+
+  if (waitForFingerRemoval && !removalProbePending && millis() >= nextRemovalProbeAt) {
+    drainSensorUart();
+    if (sendR503Command(0x01)) { // GetImg: 0x02 means finger removed
+      removalProbePending = true;
+      nextRemovalProbeAt = millis() + 250;
+    }
+  }
+
+  if (!enrollmentActive && !identifyActive && !waitForFingerRemoval && sensorReady &&
+      sdReady && rtcReady && millis() >= nextIdentifyAt) {
+    if (cachedStudentCount > 0) startIdentifyCommand();
+    else nextIdentifyAt = millis() + 1500;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// WEB API
+// -----------------------------------------------------------------------------
+
+void handleRoot() {
+  if (sdReady && SD.exists("/www/index.html")) {
+    File page = SD.open("/www/index.html", FILE_READ);
+    if (page) {
+      server.streamFile(page, "text/html; charset=utf-8");
+      page.close();
+      return;
+    }
+  }
+  server.send(503, "text/plain; charset=utf-8",
+    "Smart Prayer firmware is running, but /www/index.html is missing from the SD card. "
+    "Create a folder named www on the SD card and copy the project's web/index.html into it.");
+}
+
+void handleStatus() {
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["device"] = "Smart Prayer Attendance Web V1";
+  doc["ssid"] = AP_SSID;
+  doc["ip"] = WiFi.softAPIP().toString();
+  doc["sensorReady"] = sensorReady;
+  doc["sdReady"] = sdReady;
+  doc["rtcReady"] = rtcReady;
+  doc["students"] = cachedStudentCount;
+  doc["maxTemplates"] = R503_V1_MAX_ID + 1;
+  doc["time"] = dateTimeString();
+  doc["lastEvent"] = lastEventText;
+  doc["lastEventType"] = lastEventType;
+  doc["enrollmentActive"] = enrollmentActive;
+  doc["enrollmentStatus"] = enrollmentStatus;
+  doc["enrollmentStep"] = enrollmentStep;
+  doc["enrollmentSlot"] = enrollmentSlot == 0xFF ? -1 : enrollmentSlot;
+  doc["matchScore"] = lastMatchScore;
+  sendJson(200, doc);
+}
+
+void handleStudents() {
+  JsonDocument doc;
+  JsonArray rows = doc["students"].to<JsonArray>();
+  if (sdReady && SD.exists("/students.csv")) {
+    File f = SD.open("/students.csv", FILE_READ);
+    if (f) {
+      while (f.available()) {
+        String line = f.readStringUntil('\n');
+        line.trim();
+        if (!line.length() || line.startsWith("student_id,")) continue;
+        std::vector<String> fields = parseCsvLine(line);
+        if (fields.size() < 4) continue;
+        JsonObject obj = rows.add<JsonObject>();
+        obj["studentId"] = fields[0];
+        obj["name"] = fields[1];
+        obj["slot"] = fields[2].toInt();
+        obj["createdAt"] = fields[3];
+      }
+      f.close();
+    }
+  }
+  doc["ok"] = sdReady;
+  sendJson(sdReady ? 200 : 503, doc);
+}
+
+void handleLogs() {
+  JsonDocument doc;
+  JsonArray rows = doc["logs"].to<JsonArray>();
+  if (sdReady && SD.exists("/attendance.csv")) {
+    File f = SD.open("/attendance.csv", FILE_READ);
+    if (f) {
+      std::vector<String> lines;
+      while (f.available()) {
+        String line = f.readStringUntil('\n');
+        line.trim();
+        if (line.length() && !line.startsWith("timestamp,")) {
+          if (lines.size() >= 100) lines.erase(lines.begin());
+          lines.push_back(line);
+        }
+      }
+      f.close();
+      for (int i = (int)lines.size() - 1; i >= 0; i--) {
+        std::vector<String> fields = parseCsvLine(lines[i]);
+        if (fields.size() < 6) continue;
+        JsonObject obj = rows.add<JsonObject>();
+        obj["timestamp"] = fields[0];
+        obj["studentId"] = fields[1];
+        obj["name"] = fields[2];
+        obj["slot"] = fields[3].toInt();
+        obj["score"] = fields[4].toInt();
+        obj["result"] = fields[5];
+      }
+    }
+  }
+  doc["ok"] = sdReady;
+  sendJson(sdReady ? 200 : 503, doc);
+}
+
+void handleEnrollStart() {
+  if (!sdReady || !sensorReady || !rtcReady) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "SD card, R503 sensor, and RTC must be ready before enrolment.";
+    sendJson(503, doc);
+    return;
+  }
+  if (enrollmentActive || identifyActive || waitForFingerRemoval) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "Device is busy. Wait until the current fingerprint action finishes.";
+    sendJson(409, doc);
+    return;
+  }
+
+  JsonDocument input;
+  DeserializationError err = deserializeJson(input, server.arg("plain"));
+  if (err) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "Invalid JSON request.";
+    sendJson(400, doc);
+    return;
+  }
+
+  enrollmentStudentId = cleanText(String((const char *)(input["studentId"] | "")), 32);
+  enrollmentStudentName = cleanText(String((const char *)(input["name"] | "")), 64);
+  if (!enrollmentStudentId.length() || !enrollmentStudentName.length()) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "Enter both student ID and student name.";
+    sendJson(400, doc);
+    return;
+  }
+  if (findStudentById(enrollmentStudentId)) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "That student ID is already registered.";
+    sendJson(409, doc);
+    return;
+  }
+  if (cachedStudentCount >= (R503_V1_MAX_ID + 1)) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "The documented R503 V1 auto-enrol range is full (200 templates).";
+    sendJson(409, doc);
+    return;
+  }
+
+  startEnrollmentCommand();
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["message"] = "Enrollment started. Place the same finger on the sensor and lift it when prompted.";
+  sendJson(202, doc);
+}
+
+void handleEnrollStatus() {
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["active"] = enrollmentActive;
+  doc["status"] = enrollmentStatus;
+  doc["step"] = enrollmentStep;
+  doc["slot"] = enrollmentSlot == 0xFF ? -1 : enrollmentSlot;
+  doc["studentId"] = enrollmentStudentId;
+  doc["name"] = enrollmentStudentName;
+  sendJson(200, doc);
+}
+
+void handleEnrollCancel() {
+  if (enrollmentActive) {
+    sendR503Command(0x30);
+    enrollmentActive = false;
+    enrollmentStatus = "cancelled";
+    setLastEvent("Enrollment cancelled", "warning");
+    drawHomeScreen();
+    beginFingerRemovalWait();
+  }
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["status"] = enrollmentStatus;
+  sendJson(200, doc);
+}
+
+void handleClockSet() {
+  if (!rtcReady) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "RTC is not detected.";
+    sendJson(503, doc);
+    return;
+  }
+  JsonDocument input;
+  DeserializationError err = deserializeJson(input, server.arg("plain"));
+  int year = input["year"] | 0;
+  int month = input["month"] | 0;
+  int day = input["day"] | 0;
+  int hour = input["hour"] | -1;
+  int minute = input["minute"] | -1;
+  int second = input["second"] | -1;
+  if (err || year < 2024 || year > 2099 || month < 1 || month > 12 ||
+      day < 1 || day > 31 || hour < 0 || hour > 23 ||
+      minute < 0 || minute > 59 || second < 0 || second > 59) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "A valid browser local date/time is required.";
+    sendJson(400, doc);
+    return;
+  }
+  // Save the connected browser's local wall-clock time. This keeps the RTC
+  // display and CSV timestamps in the same timezone as the school.
+  rtc.adjust(DateTime(year, month, day, hour, minute, second));
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["time"] = dateTimeString();
+  sendJson(200, doc);
+  setLastEvent("RTC clock updated from browser", "success");
+}
+
+void handleExport() {
+  if (!sdReady || !SD.exists("/attendance.csv")) {
+    server.send(503, "text/plain", "Attendance CSV is not available.");
+    return;
+  }
+  File f = SD.open("/attendance.csv", FILE_READ);
+  if (!f) {
+    server.send(500, "text/plain", "Could not open attendance CSV.");
+    return;
+  }
+  server.sendHeader("Content-Disposition", "attachment; filename=attendance.csv");
+  server.streamFile(f, "text/csv; charset=utf-8");
+  f.close();
+}
+
+void setupWebServer() {
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/students", HTTP_GET, handleStudents);
+  server.on("/api/logs", HTTP_GET, handleLogs);
+  server.on("/api/enroll", HTTP_POST, handleEnrollStart);
+  server.on("/api/enroll/status", HTTP_GET, handleEnrollStatus);
+  server.on("/api/enroll/cancel", HTTP_POST, handleEnrollCancel);
+  server.on("/api/clock", HTTP_POST, handleClockSet);
+  server.on("/api/export.csv", HTTP_GET, handleExport);
+  server.onNotFound([]() { server.send(404, "text/plain", "Not found"); });
+  server.begin();
+}
+
+// -----------------------------------------------------------------------------
+// INITIALIZATION
+// -----------------------------------------------------------------------------
+
+void prepareSharedChipSelects() {
+  pinMode(TFT_CS_PIN, OUTPUT);
+  pinMode(SD_CS_PIN, OUTPUT);
+  digitalWrite(TFT_CS_PIN, HIGH);
+  digitalWrite(SD_CS_PIN, HIGH);
+}
+
+void initializeDisplay() {
+  tft.initR(INITR_BLACKTAB);
+  tft.setRotation(1);
+  tft.fillScreen(ST77XX_BLACK);
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setTextSize(2);
+  tft.setCursor(10, 28);
+  tft.print("SMART PRAYER");
+  tft.setTextSize(1);
+  tft.setCursor(10, 58);
+  tft.print("Starting device...");
+}
+
+void initializeStorage() {
+  SPI.begin(SPI_SCK_PIN, SPI_MISO_PIN, SPI_MOSI_PIN, SD_CS_PIN);
+  // Initialize SD first on a shared SPI bus, while TFT CS is held HIGH.
+  sdReady = SD.begin(SD_CS_PIN, SPI, 8000000);
+  if (sdReady) {
+    if (!SD.exists("/www")) SD.mkdir("/www");
+    sdReady = ensureCsvHeaders();
+    if (sdReady) cachedStudentCount = countStudents();
+  }
+}
+
+void initializeClock() {
+  Wire.begin(RTC_SDA_PIN, RTC_SCL_PIN);
+  rtcReady = rtc.begin();
+  if (rtcReady && rtc.lostPower()) {
+    // Temporary fallback only. Use the webpage's Sync Clock button to set
+    // the actual local time from the connected phone/computer.
+    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+  }
+}
+
+void initializeSensor() {
+  FingerSerial.begin(R503_BAUD, SERIAL_8N1, R503_RX_PIN, R503_TX_PIN);
+  delay(120);
+  drainSensorUart();
+
+  // CheckSensor (0x36) returns an acknowledgement when the module responds.
+  for (uint8_t attempt = 0; attempt < 3 && !sensorReady; attempt++) {
+    sendR503Command(0x36);
+    uint32_t start = millis();
+    while (millis() - start < 700) {
+      R503Packet packet;
+      if (pollR503Packet(packet) && packet.payloadLength >= 1) {
+        sensorReady = packet.payload[0] == 0x00;
+        break;
+      }
+      delay(2);
+    }
+    if (!sensorReady) delay(150);
+  }
+  if (!sensorReady) {
+    // Some R503 firmware revisions omit CheckSensor; verify by sending
+    // a harmless AutoIdentify only when there are registered students.
+    setLastEvent("R503 not responding - check UART and 3.3V", "error");
+  }
+}
+
+void initializeAccessPoint() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASSWORD);
+  delay(150);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  prepareSharedChipSelects();
+  initializeStorage(); // SD is mounted before the TFT is initialized on shared SPI.
+  initializeDisplay();
+  initializeClock();
+  initializeSensor();
+  initializeAccessPoint();
+  setupWebServer();
+
+  nextIdentifyAt = millis() + 1000;
+  if (!sdReady) setLastEvent("SD card error - check card and wiring", "error");
+  else if (!sensorReady) setLastEvent("R503 sensor not detected", "error");
+  else setLastEvent("Device ready - connect to WiFi", "success");
+  drawHomeScreen();
+  beep(1500, 80);
+}
+
+void loop() {
+  server.handleClient();
+  processSensor();
+
+  if (resultScreenActive && millis() >= resultScreenUntil) {
+    resultScreenActive = false;
+    drawHomeScreen();
+  }
+
+  // A soft reset can restore some protocol stalls without pressing EN.
+  // Re-check the sensor after an identify timeout.
+  static uint32_t nextSensorCheckAt = 0;
+  if (!sensorReady && !enrollmentActive && !identifyActive && millis() >= nextSensorCheckAt) {
+    nextSensorCheckAt = millis() + 2500;
+    drainSensorUart();
+    sendR503Command(0x36);
+    uint32_t started = millis();
+    while (millis() - started < 350) {
+      R503Packet packet;
+      if (pollR503Packet(packet) && packet.payloadLength >= 1) {
+        sensorReady = packet.payload[0] == 0x00;
+        if (sensorReady) setLastEvent("R503 sensor reconnected", "success");
+        break;
+      }
+      delay(2);
+    }
+    drawHomeScreen();
+  }
+
+  delay(2);
+}
