@@ -95,12 +95,13 @@ uint32_t resultScreenUntil = 0;
 uint32_t lastUiRefreshAt = 0;
 
 uint8_t enrollmentStep = 0;
-uint8_t enrollmentSlot = 0xFF;
+uint16_t enrollmentSlot = 0xFFFF;
 uint8_t enrollmentQualityRetries = 0;
 uint8_t lastEnrollmentError = 0;
 String enrollmentStudentId;
 String enrollmentStudentName;
 String enrollmentStatus = "idle";
+String lastStorageError = "";
 String lastEventText = "Ready";
 String lastEventType = "info";
 uint16_t lastMatchScore = 0;
@@ -430,7 +431,7 @@ void startEnrollmentCommand() {
   enrollmentActive = true;
   enrollStartedAt = millis();
   enrollmentStep = 0;
-  enrollmentSlot = 0xFF;
+  enrollmentSlot = 0xFFFF;
   enrollmentStatus = "waiting_for_finger";
   lastEnrollmentError = 0;
   lastSensorPacketAt = millis();
@@ -534,20 +535,52 @@ bool findStudentBySlot(uint16_t slot, StudentRecord &student) {
 }
 
 bool appendStudent(const String &studentId, const String &name, uint16_t slot) {
-  if (!sdReady || !rtcReady) return false;
-  // A changed/cleared sensor can start allocating from slot 0 again. Never
-  // create a second student mapping for a slot already present on this SD card.
+  lastStorageError = "";
+  if (!sdReady) {
+    lastStorageError = "SD card is not mounted";
+    return false;
+  }
+  if (!rtcReady) {
+    lastStorageError = "RTC is not ready";
+    return false;
+  }
+
+  // Never let two students share one sensor template. Keep the template intact
+  // and report the conflict; deleting it here could erase another student's finger.
   StudentRecord existing;
-  if (findStudentBySlot(slot, existing)) return false;
+  if (findStudentBySlot(slot, existing)) {
+    lastStorageError = "Sensor slot " + String(slot) +
+      " already belongs to student " + existing.studentId;
+    return false;
+  }
+
   File f = SD.open("/students.csv", FILE_APPEND);
-  if (!f) return false;
-  f.println(csvEscape(studentId) + "," + csvEscape(name) + "," + String(slot) + "," + csvEscape(dateTimeString()));
+  if (!f) {
+    lastStorageError = "Cannot open /students.csv for append";
+    return false;
+  }
+
+  String row = csvEscape(studentId) + "," + csvEscape(name) + "," +
+               String(slot) + "," + csvEscape(dateTimeString());
+  size_t written = f.println(row);
   f.flush();
   f.close();
+
+  if (written < row.length()) {
+    lastStorageError = "SD card accepted only part of the student row";
+    return false;
+  }
+
+  // Read the new mapping back before claiming that registration is complete.
+  StudentRecord verify;
+  if (!findStudentBySlot(slot, verify) || verify.studentId != studentId) {
+    lastStorageError = "Student row could not be verified after writing";
+    return false;
+  }
+
   cachedStudentCount++;
   return true;
 }
-
 bool appendAttendance(const String &studentId, const String &name, uint16_t slot,
                       uint16_t score, const String &result) {
   if (!sdReady || !rtcReady) return false;
@@ -560,13 +593,6 @@ bool appendAttendance(const String &studentId, const String &name, uint16_t slot
   return true;
 }
 
-void deleteSensorTemplate(uint16_t slot) {
-  const uint8_t params[] = {
-    (uint8_t)((slot >> 8) & 0xFF), (uint8_t)(slot & 0xFF),
-    0x00, 0x01
-  };
-  sendR503Command(0x0C, params, sizeof(params));
-}
 
 // -----------------------------------------------------------------------------
 // SENSOR EVENT HANDLING
@@ -593,7 +619,7 @@ void handleEnrollmentPacket(const R503Packet &packet) {
     if (confirmation == 0x07 && enrollmentQualityRetries < ENROLL_QUALITY_RETRY_LIMIT) {
       enrollmentQualityRetries++;
       enrollmentStep = 0;
-      enrollmentSlot = 0xFF;
+      enrollmentSlot = 0xFFFF;
       pendingEnrollment = true;
       enrollmentStatus = "retry_wait_clear";
       setLastEvent("Weak fingerprint image - retry " +
@@ -619,9 +645,9 @@ void handleEnrollmentPacket(const R503Packet &packet) {
     return;
   }
 
-  if (packet.payloadLength >= 3) {
+  if (packet.payloadLength >= 4) {
     enrollmentStep = packet.payload[1];
-    enrollmentSlot = packet.payload[2];
+    enrollmentSlot = ((uint16_t)packet.payload[2] << 8) | packet.payload[3];
     if (enrollmentStep >= 1 && enrollmentStep <= 12) {
       enrollmentStatus = "capturing";
       drawEnrollScreen();
@@ -649,12 +675,12 @@ void handleEnrollmentPacket(const R503Packet &packet) {
         drawResultScreen(true, enrollmentStudentId, enrollmentStudentName);
         beginFingerRemovalWait();
       } else {
-        // Prevent an unindexed sensor template from being left behind.
-        deleteSensorTemplate(actualSlot);
-        enrollmentStatus = "failed";
-        setLastEvent("SD write failed; template rollback requested", "error");
+        // AutoEnroll has already stored this fingerprint in the R503. Preserve
+        // it if SD writing fails; do not risk deleting another student's slot.
+        enrollmentStatus = "storage_failed";
+        setLastEvent("SD save failed: " + lastStorageError, "error");
         beepError();
-        drawResultScreen(false, "SD WRITE FAILED", "Template rollback sent");
+        drawResultScreen(false, "SD SAVE FAILED", "Template kept in sensor");
         beginFingerRemovalWait();
       }
     }
@@ -821,7 +847,7 @@ void handleStatus() {
   doc["enrollmentStep"] = enrollmentStep;
   doc["enrollmentRetryCount"] = enrollmentQualityRetries;
   doc["enrollmentErrorCode"] = lastEnrollmentError;
-  doc["enrollmentSlot"] = enrollmentSlot == 0xFF ? -1 : enrollmentSlot;
+  doc["enrollmentSlot"] = enrollmentSlot == 0xFFFF ? -1 : enrollmentSlot;
   doc["matchScore"] = lastMatchScore;
   sendJson(200, doc);
 }
@@ -890,6 +916,13 @@ void handleEnrollStart() {
     doc["ok"] = false;
     doc["error"] = "SD card, R503 sensor, and RTC must be ready before enrolment.";
     sendJson(503, doc);
+    return;
+  }
+  if (enrollmentStatus == "storage_failed") {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "A completed fingerprint is waiting to be saved. Use Retry SD save first.";
+    sendJson(409, doc);
     return;
   }
   if (enrollmentActive || pendingEnrollment) {
@@ -969,10 +1002,40 @@ void handleEnrollStatus() {
   doc["step"] = enrollmentStep;
   doc["retryCount"] = enrollmentQualityRetries;
   doc["errorCode"] = lastEnrollmentError;
-  doc["slot"] = enrollmentSlot == 0xFF ? -1 : enrollmentSlot;
+  doc["slot"] = enrollmentSlot == 0xFFFF ? -1 : enrollmentSlot;
   doc["studentId"] = enrollmentStudentId;
   doc["name"] = enrollmentStudentName;
+  doc["error"] = lastStorageError;
   sendJson(200, doc);
+}
+
+void handleEnrollRetrySave() {
+  if (enrollmentStatus != "storage_failed" || enrollmentSlot == 0xFFFF) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "There is no completed fingerprint waiting for an SD save.";
+    sendJson(409, doc);
+    return;
+  }
+
+  if (appendStudent(enrollmentStudentId, enrollmentStudentName, enrollmentSlot)) {
+    enrollmentStatus = "complete";
+    setLastEvent("Registered " + enrollmentStudentId + " in sensor slot " +
+                 String(enrollmentSlot), "success");
+    beepSuccess();
+    drawResultScreen(true, enrollmentStudentId, enrollmentStudentName);
+    beginFingerRemovalWait();
+    JsonDocument doc;
+    doc["ok"] = true;
+    doc["slot"] = enrollmentSlot;
+    sendJson(200, doc);
+    return;
+  }
+
+  JsonDocument doc;
+  doc["ok"] = false;
+  doc["error"] = lastStorageError;
+  sendJson(503, doc);
 }
 
 void handleEnrollCancel() {
@@ -1047,6 +1110,7 @@ void setupWebServer() {
   server.on("/api/logs", HTTP_GET, handleLogs);
   server.on("/api/enroll", HTTP_POST, handleEnrollStart);
   server.on("/api/enroll/status", HTTP_GET, handleEnrollStatus);
+  server.on("/api/enroll/retry-save", HTTP_POST, handleEnrollRetrySave);
   server.on("/api/enroll/cancel", HTTP_POST, handleEnrollCancel);
   server.on("/api/clock", HTTP_POST, handleClockSet);
   server.on("/api/export.csv", HTTP_GET, handleExport);
