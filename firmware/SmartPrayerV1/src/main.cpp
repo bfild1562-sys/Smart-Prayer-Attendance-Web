@@ -80,6 +80,7 @@ bool identifyActive = false;
 bool waitForFingerRemoval = false;
 bool removalProbePending = false;
 bool enrollmentActive = false;
+bool pendingEnrollment = false;
 bool resultScreenActive = false;
 
 uint32_t identifyStartedAt = 0;
@@ -689,8 +690,14 @@ void processSensor() {
       uint8_t code = packet.payloadLength ? packet.payload[0] : 0xFF;
       if (code == 0x02) { // 0x02 = no finger on the sensor
         waitForFingerRemoval = false;
-        nextIdentifyAt = millis() + 300;
-        setLastEvent("Ready for next student", "info");
+        if (pendingEnrollment) {
+          pendingEnrollment = false;
+          setLastEvent("Scanner paused - starting registration", "info");
+          startEnrollmentCommand();
+        } else {
+          nextIdentifyAt = millis() + 300;
+          setLastEvent("Ready for next student", "info");
+        }
       } else {
         nextRemovalProbeAt = millis() + 220;
       }
@@ -762,7 +769,7 @@ void handleStatus() {
   doc["time"] = dateTimeString();
   doc["lastEvent"] = lastEventText;
   doc["lastEventType"] = lastEventType;
-  doc["enrollmentActive"] = enrollmentActive;
+  doc["enrollmentActive"] = enrollmentActive || pendingEnrollment;
   doc["enrollmentStatus"] = enrollmentStatus;
   doc["enrollmentStep"] = enrollmentStep;
   doc["enrollmentSlot"] = enrollmentSlot == 0xFF ? -1 : enrollmentSlot;
@@ -836,10 +843,10 @@ void handleEnrollStart() {
     sendJson(503, doc);
     return;
   }
-  if (enrollmentActive || identifyActive || waitForFingerRemoval) {
+  if (enrollmentActive || pendingEnrollment) {
     JsonDocument doc;
     doc["ok"] = false;
-    doc["error"] = "Device is busy. Wait until the current fingerprint action finishes.";
+    doc["error"] = "A fingerprint registration is already in progress.";
     sendJson(409, doc);
     return;
   }
@@ -878,17 +885,34 @@ void handleEnrollStart() {
     return;
   }
 
-  startEnrollmentCommand();
+  // AutoIdentify normally runs continuously once at least one student exists.
+  // Cancel that background scan when an administrator requests registration.
+  // Then wait for the sensor to confirm that no finger is touching it before
+  // beginning AutoEnroll, so a finger from the previous attendance scan cannot
+  // accidentally become the first sample of a new student's registration.
+  if (identifyActive) {
+    sendR503Command(0x30); // R503 Cancel instruction
+    identifyActive = false;
+  }
+
+  pendingEnrollment = true;
+  enrollmentStatus = "waiting_for_clear";
+  if (!waitForFingerRemoval) {
+    waitForFingerRemoval = true;
+    removalProbePending = false;
+    nextRemovalProbeAt = millis() + 180;
+  }
+
   JsonDocument doc;
   doc["ok"] = true;
-  doc["message"] = "Enrollment started. Place the same finger on the sensor and lift it when prompted.";
+  doc["message"] = "Attendance scanning paused. Lift any finger from the sensor; registration will start automatically when the sensor is clear.";
   sendJson(202, doc);
 }
 
 void handleEnrollStatus() {
   JsonDocument doc;
   doc["ok"] = true;
-  doc["active"] = enrollmentActive;
+  doc["active"] = enrollmentActive || pendingEnrollment;
   doc["status"] = enrollmentStatus;
   doc["step"] = enrollmentStep;
   doc["slot"] = enrollmentSlot == 0xFF ? -1 : enrollmentSlot;
@@ -898,13 +922,13 @@ void handleEnrollStatus() {
 }
 
 void handleEnrollCancel() {
-  if (enrollmentActive) {
-    sendR503Command(0x30);
+  if (enrollmentActive || pendingEnrollment) {
+    if (enrollmentActive) sendR503Command(0x30);
     enrollmentActive = false;
+    pendingEnrollment = false;
     enrollmentStatus = "cancelled";
     setLastEvent("Enrollment cancelled", "warning");
-    drawHomeScreen();
-    beginFingerRemovalWait();
+    if (!waitForFingerRemoval) beginFingerRemovalWait();
   }
   JsonDocument doc;
   doc["ok"] = true;
