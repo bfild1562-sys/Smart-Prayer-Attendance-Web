@@ -26,6 +26,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
 #include <ArduinoJson.h>
+#include "web_page.h"  // generated from /web/index.html during every build
 #include <vector>
 
 // -----------------------------------------------------------------------------
@@ -755,17 +756,9 @@ void processSensor() {
 // -----------------------------------------------------------------------------
 
 void handleRoot() {
-  if (sdReady && SD.exists("/www/index.html")) {
-    File page = SD.open("/www/index.html", FILE_READ);
-    if (page) {
-      server.streamFile(page, "text/html; charset=utf-8");
-      page.close();
-      return;
-    }
-  }
-  server.send(503, "text/plain; charset=utf-8",
-    "Smart Prayer firmware is running, but /www/index.html is missing from the SD card. "
-    "Create a folder named www on the SD card and copy the project's web/index.html into it.");
+  // The dashboard is compiled into flash from web/index.html by embed_web.py.
+  // It is available even when the SD card only contains attendance data files.
+  server.send_P(200, "text/html; charset=utf-8", WEB_PAGE, sizeof(WEB_PAGE) - 1);
 }
 
 void handleStatus() {
@@ -1042,7 +1035,6 @@ void initializeStorage() {
   // Initialize SD first on a shared SPI bus, while TFT CS is held HIGH.
   sdReady = SD.begin(SD_CS_PIN, SPI, 8000000);
   if (sdReady) {
-    if (!SD.exists("/www")) SD.mkdir("/www");
     sdReady = ensureCsvHeaders();
     if (sdReady) cachedStudentCount = countStudents();
   }
