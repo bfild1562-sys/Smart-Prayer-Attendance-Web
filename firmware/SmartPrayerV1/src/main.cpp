@@ -86,6 +86,7 @@ bool resultScreenActive = false;
 uint32_t identifyStartedAt = 0;
 uint32_t nextIdentifyAt = 0;
 uint32_t nextRemovalProbeAt = 0;
+uint32_t removalProbeSentAt = 0;
 uint32_t lastSensorPacketAt = 0;
 uint32_t enrollStartedAt = 0;
 uint32_t resultScreenUntil = 0;
@@ -722,11 +723,23 @@ void processSensor() {
     sensorReady = false;
   }
 
+  // Never let one lost GetImg response lock the device permanently. Retry
+  // the finger-clear probe if the sensor does not answer within 900 ms.
+  if (waitForFingerRemoval && removalProbePending &&
+      millis() - removalProbeSentAt > 900) {
+    removalProbePending = false;
+    nextRemovalProbeAt = millis() + 100;
+    setLastEvent("Retrying sensor finger-clear check", "warning");
+  }
+
   if (waitForFingerRemoval && !removalProbePending && millis() >= nextRemovalProbeAt) {
     drainSensorUart();
-    if (sendR503Command(0x01)) { // GetImg: 0x02 means finger removed
+    if (sendR503Command(0x01)) { // GetImg: 0x02 means no finger is touching sensor
       removalProbePending = true;
+      removalProbeSentAt = millis();
       nextRemovalProbeAt = millis() + 250;
+    } else {
+      nextRemovalProbeAt = millis() + 300;
     }
   }
 
