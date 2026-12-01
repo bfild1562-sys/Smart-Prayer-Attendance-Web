@@ -4,3 +4,4 @@
 *.bin
 *.elf
 *.map
+firmware/SmartPrayerV1/include/web_page.h
