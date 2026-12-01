@@ -72,7 +72,7 @@
                 <div class="field"><label for="studentId">Student ID / Index number</label><input id="studentId" name="studentId" maxlength="32" placeholder="e.g. 2505" autocomplete="off" required></div>
                 <div class="field"><label for="studentName">Student full name</label><input id="studentName" name="name" maxlength="64" placeholder="Enter student name" autocomplete="off" required></div>
               </div>
-              <div class="form-actions"><button class="btn primary" id="startEnrollBtn" type="submit">＋ Start fingerprint enrolment</button><button class="btn danger" id="cancelEnrollBtn" type="button" hidden>Cancel enrolment</button></div>
+              <div class="form-actions"><button class="btn primary" id="startEnrollBtn" type="submit">＋ Start fingerprint enrolment</button><button class="btn danger" id="cancelEnrollBtn" type="button" hidden>Cancel enrolment</button><button class="btn" id="retrySaveBtn" type="button" hidden>↻ Retry SD save</button></div>
               <div class="hint">Use the same clean, dry finger for all six samples. Keep it flat and still while the sensor captures and processes each sample. Lift it fully only after the page says “Lift your finger”. Do not press hard or slide the finger.</div>
             </form>
             <div class="enroll-status" id="enrollStatus">
@@ -237,7 +237,14 @@
         } else if (s.status === "capturing") {
           $("enrollTitle").textContent = "Capturing fingerprint…";
           $("enrollMessage").textContent = `Sensor step ${s.step} of 15`;
+        } else if (s.status === "storage_failed") {
+          $("enrollTitle").textContent = "Fingerprint stored — SD save needs retry";
+          $("enrollMessage").textContent = `Sensor slot ${s.slot}: ${s.error || "SD write failed"}. The fingerprint is safely kept in the R503. Check the SD card, then press Retry SD save.`;
+          $("enrollMessage").className = "status-message error";
+          $("retrySaveBtn").hidden = false;
+          finishEnrollment(false, true);
         } else if (s.status === "complete") {
+          $("retrySaveBtn").hidden = true;
           $("enrollTitle").textContent = "Registration complete";
           $("enrollMessage").textContent = `Saved in sensor slot ${s.slot}. Student record saved to SD card.`;
           $("enrollMessage").className = "status-message";
@@ -265,12 +272,13 @@
       enrollPolling = setInterval(pollEnrollment, 450);
     }
 
-    function finishEnrollment(success) {
+    function finishEnrollment(success, keepVisible = false) {
       if (enrollPolling) clearInterval(enrollPolling);
       enrollPolling = null;
       $("cancelEnrollBtn").hidden = true;
       $("startEnrollBtn").disabled = false;
-      if (!success) setTimeout(() => $("enrollStatus").classList.remove("show"), 3500);
+      if (!keepVisible) $("retrySaveBtn").hidden = true;
+      if (!success && !keepVisible) setTimeout(() => $("enrollStatus").classList.remove("show"), 3500);
     }
 
     $("enrollForm").addEventListener("submit", async (event) => {
@@ -290,6 +298,27 @@
       } catch (error) {
         $("startEnrollBtn").disabled = false;
         toast(error.message, true);
+      }
+    });
+
+    $("retrySaveBtn").addEventListener("click", async () => {
+      const button = $("retrySaveBtn");
+      button.disabled = true;
+      try {
+        const result = await api("/api/enroll/retry-save", {method:"POST"});
+        button.hidden = true;
+        $("enrollTitle").textContent = "Registration complete";
+        $("enrollMessage").textContent = `Fingerprint saved to SD card in sensor slot ${result.slot}.`;
+        $("enrollMessage").className = "status-message";
+        toast("Student mapping saved successfully.");
+        finishEnrollment(true);
+        await refreshAll();
+      } catch (error) {
+        $("enrollMessage").textContent = error.message;
+        $("enrollMessage").className = "status-message error";
+        toast(error.message, true);
+      } finally {
+        button.disabled = false;
       }
     });
 
