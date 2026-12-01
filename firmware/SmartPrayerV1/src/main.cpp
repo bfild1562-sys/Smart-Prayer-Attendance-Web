@@ -1090,14 +1090,57 @@ void handleEnrollStart() {
   enrollmentQualityRetries = 0;
   lastEnrollmentError = 0;
 
-  // AutoIdentify normally runs continuously once at least one student exists.
-  // Cancel that background scan when an administrator requests registration.
-  // Then wait for the sensor to confirm that no finger is touching it before
-  // beginning AutoEnroll, so a finger from the previous attendance scan cannot
-  // accidentally become the first sample of a new student's registration.
+  // Stop both the background identify scan and any finger-clear probe
+  // before asking the R503 which template slots are actually occupied.
   if (identifyActive) {
     sendR503Command(0x30); // R503 Cancel instruction
     identifyActive = false;
+    delay(80);
+  }
+  waitForFingerRemoval = false;
+  removalProbePending = false;
+  drainSensorUart();
+
+  // AutoEnroll (0xC8) always chooses the first empty slot. Do not allow a new
+  // student to occupy a slot that is still assigned to someone in students.csv.
+  // This protects against stale SD mappings left by an earlier failed build.
+  uint8_t templateTable[32];
+  if (!readTemplateIndexPage0(templateTable)) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "Cannot read R503 template index before registration. Check the sensor and retry.";
+    sendJson(503, doc);
+    nextIdentifyAt = millis() + 500;
+    return;
+  }
+
+  uint16_t nextFreeSlot = 0xFFFF;
+  for (uint16_t slot = 0; slot <= R503_V1_MAX_ID; slot++) {
+    if (!templateSlotIsUsed(templateTable, slot)) {
+      nextFreeSlot = slot;
+      break;
+    }
+  }
+  if (nextFreeSlot == 0xFFFF) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "The R503 fingerprint library has no free slot in the supported 0–199 range.";
+    sendJson(409, doc);
+    nextIdentifyAt = millis() + 500;
+    return;
+  }
+
+  StudentRecord nextSlotOwner;
+  if (findStudentBySlot(nextFreeSlot, nextSlotOwner) &&
+      nextSlotOwner.studentId != enrollmentStudentId) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "The next empty sensor slot " + String(nextFreeSlot) +
+      " is still assigned in students.csv to " + nextSlotOwner.studentId +
+      ". Re-register that student with the same ID first, or use Recover stored fingerprints.";
+    sendJson(409, doc);
+    nextIdentifyAt = millis() + 500;
+    return;
   }
 
   pendingEnrollment = true;
