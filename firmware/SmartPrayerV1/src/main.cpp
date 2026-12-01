@@ -64,6 +64,7 @@ static constexpr uint8_t R503_AUTO_ASSIGN_ID = 0xC8;
 static constexpr uint16_t R503_V1_MAX_ID = 199;
 static constexpr uint32_t ENROLL_TIMEOUT_MS = 120000;
 static constexpr uint32_t IDENTIFY_TIMEOUT_MS = 14000;
+static constexpr uint8_t ENROLL_QUALITY_RETRY_LIMIT = 3;
 
 // -----------------------------------------------------------------------------
 // GLOBAL OBJECTS AND STATE
@@ -95,6 +96,8 @@ uint32_t lastUiRefreshAt = 0;
 
 uint8_t enrollmentStep = 0;
 uint8_t enrollmentSlot = 0xFF;
+uint8_t enrollmentQualityRetries = 0;
+uint8_t lastEnrollmentError = 0;
 String enrollmentStudentId;
 String enrollmentStudentName;
 String enrollmentStatus = "idle";
@@ -294,6 +297,17 @@ void drawEnrollScreen() {
   tft.print("STEP ");
   tft.print(min((uint8_t)6, (uint8_t)((enrollmentStep + 1) / 2)));
   tft.print("/6");
+  tft.setTextSize(1);
+  tft.setCursor(9, 117);
+  if (enrollmentStep == 0) {
+    tft.print("PLACE FINGER");
+  } else if (enrollmentStep <= 12 && (enrollmentStep % 2) == 1) {
+    tft.print("KEEP STILL - CAPTURING");
+  } else if (enrollmentStep <= 12) {
+    tft.print("LIFT FINGER COMPLETELY");
+  } else {
+    tft.print("CHECKING TEMPLATE");
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -418,6 +432,7 @@ void startEnrollmentCommand() {
   enrollmentStep = 0;
   enrollmentSlot = 0xFF;
   enrollmentStatus = "waiting_for_finger";
+  lastEnrollmentError = 0;
   lastSensorPacketAt = millis();
   drawEnrollScreen();
 }
@@ -570,11 +585,36 @@ void handleEnrollmentPacket(const R503Packet &packet) {
 
   if (confirmation != 0x00) {
     enrollmentActive = false;
+    lastEnrollmentError = confirmation;
+
+    // R503 0x07 means too few usable fingerprint features were extracted.
+    // The failed AutoEnroll session has ended, so wait for a full finger lift
+    // and restart the six-sample sequence. This never accepts a weak template.
+    if (confirmation == 0x07 && enrollmentQualityRetries < ENROLL_QUALITY_RETRY_LIMIT) {
+      enrollmentQualityRetries++;
+      enrollmentStep = 0;
+      enrollmentSlot = 0xFF;
+      pendingEnrollment = true;
+      enrollmentStatus = "retry_wait_clear";
+      setLastEvent("Weak fingerprint image - retry " +
+                   String(enrollmentQualityRetries) + "/" +
+                   String(ENROLL_QUALITY_RETRY_LIMIT), "warning");
+      beep(700, 130);
+      drawResultScreen(false, "LOW IMAGE QUALITY", "Lift, dry, reposition");
+      beginFingerRemovalWait();
+      return;
+    }
+
+    pendingEnrollment = false;
     enrollmentStatus = "failed";
-    String message = "Enrollment failed (sensor 0x" + String(confirmation, HEX) + ")";
-    setLastEvent(message, "error");
+    String reason = confirmation == 0x07
+      ? "Too few fingerprint features"
+      : "Enrollment failed";
+    setLastEvent(reason + " (R503 0x" + String(confirmation, HEX) + ")", "error");
     beepError();
-    drawResultScreen(false, "ENROLL FAILED", "Check finger / sensor");
+    drawResultScreen(false,
+      confirmation == 0x07 ? "LOW IMAGE QUALITY" : "ENROLL FAILED",
+      confirmation == 0x07 ? "Clean / dry / center" : "Check finger / sensor");
     beginFingerRemovalWait();
     return;
   }
@@ -602,6 +642,8 @@ void handleEnrollmentPacket(const R503Packet &packet) {
 
       if (appendStudent(enrollmentStudentId, enrollmentStudentName, actualSlot)) {
         enrollmentStatus = "complete";
+        enrollmentQualityRetries = 0;
+        lastEnrollmentError = 0;
         setLastEvent("Registered " + enrollmentStudentId, "success");
         beepSuccess();
         drawResultScreen(true, enrollmentStudentId, enrollmentStudentName);
@@ -618,7 +660,6 @@ void handleEnrollmentPacket(const R503Packet &packet) {
     }
   }
 }
-
 void handleIdentifyPacket(const R503Packet &packet) {
   if (packet.payloadLength < 1) return;
   uint8_t confirmation = packet.payload[0];
@@ -778,6 +819,8 @@ void handleStatus() {
   doc["enrollmentActive"] = enrollmentActive || pendingEnrollment;
   doc["enrollmentStatus"] = enrollmentStatus;
   doc["enrollmentStep"] = enrollmentStep;
+  doc["enrollmentRetryCount"] = enrollmentQualityRetries;
+  doc["enrollmentErrorCode"] = lastEnrollmentError;
   doc["enrollmentSlot"] = enrollmentSlot == 0xFF ? -1 : enrollmentSlot;
   doc["matchScore"] = lastMatchScore;
   sendJson(200, doc);
@@ -891,6 +934,9 @@ void handleEnrollStart() {
     return;
   }
 
+  enrollmentQualityRetries = 0;
+  lastEnrollmentError = 0;
+
   // AutoIdentify normally runs continuously once at least one student exists.
   // Cancel that background scan when an administrator requests registration.
   // Then wait for the sensor to confirm that no finger is touching it before
@@ -921,6 +967,8 @@ void handleEnrollStatus() {
   doc["active"] = enrollmentActive || pendingEnrollment;
   doc["status"] = enrollmentStatus;
   doc["step"] = enrollmentStep;
+  doc["retryCount"] = enrollmentQualityRetries;
+  doc["errorCode"] = lastEnrollmentError;
   doc["slot"] = enrollmentSlot == 0xFF ? -1 : enrollmentSlot;
   doc["studentId"] = enrollmentStudentId;
   doc["name"] = enrollmentStudentName;
