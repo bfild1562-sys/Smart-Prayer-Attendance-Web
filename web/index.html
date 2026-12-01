@@ -210,7 +210,10 @@
       try {
         const s = await api("/api/enroll/status");
         paintProgress(s.step || 0);
-        if (s.status === "waiting_for_finger") {
+        if (s.status === "waiting_for_clear") {
+          $("enrollTitle").textContent = "Preparing fingerprint registration…";
+          $("enrollMessage").textContent = "Attendance scanning is paused. Lift any finger from the sensor; registration will start automatically.";
+        } else if (s.status === "waiting_for_finger") {
           $("enrollTitle").textContent = "Waiting for first fingerprint…";
           $("enrollMessage").textContent = "Place the registered finger on the sensor.";
         } else if (s.status === "capturing") {
