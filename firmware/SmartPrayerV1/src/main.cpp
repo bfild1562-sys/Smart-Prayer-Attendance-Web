@@ -723,8 +723,8 @@ void processSensor() {
     }
   }
 
-  if (!enrollmentActive && !identifyActive && !waitForFingerRemoval && sensorReady &&
-      sdReady && rtcReady && millis() >= nextIdentifyAt) {
+  if (!enrollmentActive && !identifyActive && !waitForFingerRemoval && !resultScreenActive &&
+      sensorReady && sdReady && rtcReady && millis() >= nextIdentifyAt) {
     if (cachedStudentCount > 0) startIdentifyCommand();
     else nextIdentifyAt = millis() + 1500;
   }
