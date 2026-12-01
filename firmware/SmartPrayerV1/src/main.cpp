@@ -456,6 +456,30 @@ void beginFingerRemovalWait() {
   nextRemovalProbeAt = millis() + 180;
 }
 
+bool readTemplateIndexPage0(uint8_t table[32]) {
+  const uint8_t page = 0;
+  drainSensorUart();
+  if (!sendR503Command(0x1F, &page, 1)) return false;
+  uint32_t started = millis();
+  while (millis() - started < 1800) {
+    R503Packet packet;
+    if (pollR503Packet(packet)) {
+      if (packet.payloadLength >= 33 && packet.payload[0] == 0x00) {
+        memcpy(table, &packet.payload[1], 32);
+        return true;
+      }
+      if (packet.payloadLength >= 1 && packet.payload[0] != 0x00) return false;
+    }
+    delay(2);
+  }
+  return false;
+}
+
+bool templateSlotIsUsed(const uint8_t table[32], uint16_t slot) {
+  if (slot > R503_V1_MAX_ID) return false;
+  return (table[slot / 8] & (1U << (slot % 8))) != 0;
+}
+
 // -----------------------------------------------------------------------------
 // SD CARD STUDENT AND ATTENDANCE STORAGE
 // -----------------------------------------------------------------------------
@@ -510,6 +534,28 @@ bool findStudentById(const String &studentId) {
   return found;
 }
 
+bool findStudentByIdRecord(const String &studentId, StudentRecord &student) {
+  if (!sdReady || !SD.exists("/students.csv")) return false;
+  File f = SD.open("/students.csv", FILE_READ);
+  if (!f) return false;
+  bool found = false;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (!line.length() || line.startsWith("student_id,")) continue;
+    std::vector<String> row = parseCsvLine(line);
+    if (row.size() < 4 || row[0] != studentId) continue;
+    student.studentId = row[0];
+    student.name = row[1];
+    student.slot = (uint16_t)row[2].toInt();
+    student.createdAt = row[3];
+    found = true;
+    break;
+  }
+  f.close();
+  return found;
+}
+
 bool findStudentBySlot(uint16_t slot, StudentRecord &student) {
   if (!sdReady || !SD.exists("/students.csv")) return false;
   File f = SD.open("/students.csv", FILE_READ);
@@ -534,6 +580,81 @@ bool findStudentBySlot(uint16_t slot, StudentRecord &student) {
   return found;
 }
 
+bool rewriteStudentRow(const String &studentId, const String &name, uint16_t slot) {
+  if (!SD.exists("/students.csv")) {
+    lastStorageError = "students.csv is missing";
+    return false;
+  }
+
+  SD.remove("/students.tmp");
+  File source = SD.open("/students.csv", FILE_READ);
+  if (!source) {
+    lastStorageError = "Cannot read students.csv";
+    return false;
+  }
+  File temp = SD.open("/students.tmp", FILE_WRITE);
+  if (!temp) {
+    source.close();
+    lastStorageError = "Cannot create temporary student file on SD card";
+    return false;
+  }
+
+  String newRow = csvEscape(studentId) + "," + csvEscape(name) + "," +
+                  String(slot) + "," + csvEscape(dateTimeString());
+  bool replaced = false;
+  bool writeOk = true;
+  while (source.available()) {
+    String line = source.readStringUntil('\n');
+    line.trim();
+    if (!line.length()) continue;
+    if (line.startsWith("student_id,")) {
+      if (temp.println(line) < line.length()) writeOk = false;
+      continue;
+    }
+    std::vector<String> fields = parseCsvLine(line);
+    if (fields.size() >= 1 && fields[0] == studentId) {
+      if (temp.println(newRow) < newRow.length()) writeOk = false;
+      replaced = true;
+    } else {
+      if (temp.println(line) < line.length()) writeOk = false;
+    }
+  }
+  if (!replaced && temp.println(newRow) < newRow.length()) writeOk = false;
+  temp.flush();
+  temp.close();
+  source.close();
+
+  if (!writeOk) {
+    SD.remove("/students.tmp");
+    lastStorageError = "SD card could not write the replacement student file";
+    return false;
+  }
+
+  SD.remove("/students.bak");
+  if (!SD.rename("/students.csv", "/students.bak")) {
+    SD.remove("/students.tmp");
+    lastStorageError = "Cannot protect the old students.csv before replacing it";
+    return false;
+  }
+  if (!SD.rename("/students.tmp", "/students.csv")) {
+    SD.rename("/students.bak", "/students.csv");
+    lastStorageError = "Cannot install the updated students.csv; old file restored";
+    return false;
+  }
+
+  StudentRecord verify;
+  if (!findStudentBySlot(slot, verify) || verify.studentId != studentId) {
+    SD.remove("/students.csv");
+    SD.rename("/students.bak", "/students.csv");
+    lastStorageError = "Updated student mapping did not verify; old file restored";
+    return false;
+  }
+
+  SD.remove("/students.bak");
+  cachedStudentCount = countStudents();
+  return true;
+}
+
 bool appendStudent(const String &studentId, const String &name, uint16_t slot) {
   lastStorageError = "";
   if (!sdReady) {
@@ -545,14 +666,21 @@ bool appendStudent(const String &studentId, const String &name, uint16_t slot) {
     return false;
   }
 
-  // Never let two students share one sensor template. Keep the template intact
-  // and report the conflict; deleting it here could erase another student's finger.
-  StudentRecord existing;
-  if (findStudentBySlot(slot, existing)) {
+  StudentRecord slotOwner;
+  bool slotTaken = findStudentBySlot(slot, slotOwner);
+  if (slotTaken && slotOwner.studentId != studentId) {
     lastStorageError = "Sensor slot " + String(slot) +
-      " already belongs to student " + existing.studentId;
+      " already belongs to student " + slotOwner.studentId;
     return false;
   }
+
+  StudentRecord oldStudent;
+  bool studentExists = findStudentByIdRecord(studentId, oldStudent);
+  if (studentExists && oldStudent.slot == slot) {
+    cachedStudentCount = countStudents();
+    return true;
+  }
+  if (studentExists) return rewriteStudentRow(studentId, name, slot);
 
   File f = SD.open("/students.csv", FILE_APPEND);
   if (!f) {
@@ -565,20 +693,17 @@ bool appendStudent(const String &studentId, const String &name, uint16_t slot) {
   size_t written = f.println(row);
   f.flush();
   f.close();
-
   if (written < row.length()) {
     lastStorageError = "SD card accepted only part of the student row";
     return false;
   }
 
-  // Read the new mapping back before claiming that registration is complete.
   StudentRecord verify;
   if (!findStudentBySlot(slot, verify) || verify.studentId != studentId) {
     lastStorageError = "Student row could not be verified after writing";
     return false;
   }
-
-  cachedStudentCount++;
+  cachedStudentCount = countStudents();
   return true;
 }
 bool appendAttendance(const String &studentId, const String &name, uint16_t slot,
@@ -952,14 +1077,9 @@ void handleEnrollStart() {
     sendJson(400, doc);
     return;
   }
-  if (findStudentById(enrollmentStudentId)) {
-    JsonDocument doc;
-    doc["ok"] = false;
-    doc["error"] = "That student ID is already registered.";
-    sendJson(409, doc);
-    return;
-  }
-  if (cachedStudentCount >= (R503_V1_MAX_ID + 1)) {
+  StudentRecord existingStudent;
+  bool reRegistering = findStudentByIdRecord(enrollmentStudentId, existingStudent);
+  if (cachedStudentCount >= (R503_V1_MAX_ID + 1) && !reRegistering) {
     JsonDocument doc;
     doc["ok"] = false;
     doc["error"] = "The documented R503 V1 auto-enrol range is full (200 templates).";
@@ -1038,6 +1158,171 @@ void handleEnrollRetrySave() {
   sendJson(503, doc);
 }
 
+void handleUnmappedTemplates() {
+  if (!sdReady || !sensorReady) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "SD card and R503 sensor must be ready.";
+    sendJson(503, doc);
+    return;
+  }
+  if (enrollmentActive || pendingEnrollment || waitForFingerRemoval) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "Wait until the current fingerprint action is fully finished.";
+    sendJson(409, doc);
+    return;
+  }
+  if (identifyActive) {
+    sendR503Command(0x30);
+    identifyActive = false;
+    delay(80);
+    drainSensorUart();
+  }
+
+  uint8_t table[32];
+  if (!readTemplateIndexPage0(table)) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "Could not read the R503 template index. Check the sensor and try again.";
+    sendJson(503, doc);
+    nextIdentifyAt = millis() + 500;
+    return;
+  }
+
+  bool mappedSlots[R503_V1_MAX_ID + 1] = {};
+  std::vector<StudentRecord> records;
+  File f = SD.open("/students.csv", FILE_READ);
+  if (!f) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "Cannot read students.csv.";
+    sendJson(503, doc);
+    nextIdentifyAt = millis() + 500;
+    return;
+  }
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (!line.length() || line.startsWith("student_id,")) continue;
+    std::vector<String> fields = parseCsvLine(line);
+    if (fields.size() < 4) continue;
+    StudentRecord record;
+    record.studentId = fields[0];
+    record.name = fields[1];
+    record.slot = (uint16_t)fields[2].toInt();
+    record.createdAt = fields[3];
+    records.push_back(record);
+    if (record.slot <= R503_V1_MAX_ID) mappedSlots[record.slot] = true;
+  }
+  f.close();
+
+  JsonDocument doc;
+  JsonArray unmapped = doc["unmappedTemplates"].to<JsonArray>();
+  JsonArray missing = doc["missingMappings"].to<JsonArray>();
+  uint16_t usedCount = 0;
+  for (uint16_t slot = 0; slot <= R503_V1_MAX_ID; slot++) {
+    bool used = templateSlotIsUsed(table, slot);
+    if (used) {
+      usedCount++;
+      if (!mappedSlots[slot]) unmapped.add(slot);
+    }
+  }
+  for (const StudentRecord &record : records) {
+    bool sensorHasTemplate = record.slot <= R503_V1_MAX_ID &&
+                             templateSlotIsUsed(table, record.slot);
+    if (!sensorHasTemplate) {
+      JsonObject item = missing.add<JsonObject>();
+      item["studentId"] = record.studentId;
+      item["name"] = record.name;
+      item["slot"] = record.slot;
+    }
+  }
+  doc["ok"] = true;
+  doc["sensorTemplateCount"] = usedCount;
+  doc["unmappedTemplates"] = unmapped;
+  doc["missingMappings"] = missing;
+  sendJson(200, doc);
+  nextIdentifyAt = millis() + 500;
+}
+
+void handleLinkExistingTemplate() {
+  if (!sdReady || !sensorReady || !rtcReady) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "SD card, R503 sensor, and RTC must be ready.";
+    sendJson(503, doc);
+    return;
+  }
+  if (enrollmentActive || pendingEnrollment || waitForFingerRemoval) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "Wait until the current fingerprint action is fully finished.";
+    sendJson(409, doc);
+    return;
+  }
+
+  JsonDocument input;
+  DeserializationError err = deserializeJson(input, server.arg("plain"));
+  if (err) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "Invalid recovery request.";
+    sendJson(400, doc);
+    return;
+  }
+  String studentId = cleanText(String((const char *)(input["studentId"] | "")), 32);
+  String name = cleanText(String((const char *)(input["name"] | "")), 64);
+  int slot = input["slot"] | -1;
+  if (!studentId.length() || !name.length() || slot < 0 || slot > R503_V1_MAX_ID) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "Enter a student ID, name, and valid sensor slot.";
+    sendJson(400, doc);
+    return;
+  }
+
+  if (identifyActive) {
+    sendR503Command(0x30);
+    identifyActive = false;
+    delay(80);
+    drainSensorUart();
+  }
+  uint8_t table[32];
+  if (!readTemplateIndexPage0(table)) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "Could not read the R503 template index.";
+    sendJson(503, doc);
+    nextIdentifyAt = millis() + 500;
+    return;
+  }
+  if (!templateSlotIsUsed(table, (uint16_t)slot)) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = "That sensor slot is empty. Refresh the available templates.";
+    sendJson(404, doc);
+    nextIdentifyAt = millis() + 500;
+    return;
+  }
+  if (!appendStudent(studentId, name, (uint16_t)slot)) {
+    JsonDocument doc;
+    doc["ok"] = false;
+    doc["error"] = lastStorageError;
+    sendJson(409, doc);
+    nextIdentifyAt = millis() + 500;
+    return;
+  }
+
+  setLastEvent("Linked sensor slot " + String(slot) + " to " + studentId, "success");
+  beepSuccess();
+  beginFingerRemovalWait();
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["slot"] = slot;
+  sendJson(200, doc);
+}
+
 void handleEnrollCancel() {
   if (enrollmentActive || pendingEnrollment) {
     if (enrollmentActive) sendR503Command(0x30);
@@ -1111,6 +1396,8 @@ void setupWebServer() {
   server.on("/api/enroll", HTTP_POST, handleEnrollStart);
   server.on("/api/enroll/status", HTTP_GET, handleEnrollStatus);
   server.on("/api/enroll/retry-save", HTTP_POST, handleEnrollRetrySave);
+  server.on("/api/templates/unmapped", HTTP_GET, handleUnmappedTemplates);
+  server.on("/api/students/link-template", HTTP_POST, handleLinkExistingTemplate);
   server.on("/api/enroll/cancel", HTTP_POST, handleEnrollCancel);
   server.on("/api/clock", HTTP_POST, handleClockSet);
   server.on("/api/export.csv", HTTP_GET, handleExport);
