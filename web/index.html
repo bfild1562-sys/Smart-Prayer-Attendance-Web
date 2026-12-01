@@ -73,7 +73,7 @@
                 <div class="field"><label for="studentName">Student full name</label><input id="studentName" name="name" maxlength="64" placeholder="Enter student name" autocomplete="off" required></div>
               </div>
               <div class="form-actions"><button class="btn primary" id="startEnrollBtn" type="submit">＋ Start fingerprint enrolment</button><button class="btn danger" id="cancelEnrollBtn" type="button" hidden>Cancel enrolment</button></div>
-              <div class="hint">Keep the same finger on the sensor for each capture. Lift it fully whenever the sensor asks you to remove it. Do not close this page during registration.</div>
+              <div class="hint">Use the same clean, dry finger for all six samples. Keep it flat and still while the sensor captures and processes each sample. Lift it fully only after the page says “Lift your finger”. Do not press hard or slide the finger.</div>
             </form>
             <div class="enroll-status" id="enrollStatus">
               <div class="enroll-top"><span id="enrollTitle">Waiting for fingerprint…</span><span id="enrollCount">0 / 6</span></div>
@@ -200,12 +200,26 @@
     }
 
     function paintProgress(step) {
-      const completed = step === 15 ? 6 : Math.min(6, Math.ceil((step || 0) / 2));
+      // A sample counts only after its feature-generation step (2, 4, 6...).
+      const completed = step === 15 ? 6 : Math.min(6, Math.floor((step || 0) / 2));
       $("enrollCount").textContent = `${completed} / 6`;
       [...$("progressBars").children].forEach((bar, index) => bar.classList.toggle("done", index < completed));
-      if (completed < 6) $("enrollSub").textContent = completed % 2 ? "Lift your finger when the sensor asks, then place it again." : "Keep the same finger positioned steadily.";
-    }
 
+      if (!step) {
+        $("enrollSub").textContent = "Place the selected finger flat in the centre of the sensor.";
+      } else if (step >= 1 && step <= 12) {
+        const sample = Math.ceil(step / 2);
+        $("enrollSub").textContent = (step % 2 === 1)
+          ? `Sample ${sample}/6: keep your finger still while the sensor processes it.`
+          : `Sample ${sample}/6 accepted. Lift your finger completely and wait.`;
+      } else if (step === 13) {
+        $("enrollSub").textContent = "Checking fingerprint consistency… keep your finger off the sensor.";
+      } else if (step === 14) {
+        $("enrollSub").textContent = "Combining the six samples…";
+      } else if (step === 15) {
+        $("enrollSub").textContent = "Saving the fingerprint template…";
+      }
+    }
     async function pollEnrollment() {
       try {
         const s = await api("/api/enroll/status");
@@ -213,9 +227,13 @@
         if (s.status === "waiting_for_clear") {
           $("enrollTitle").textContent = "Preparing fingerprint registration…";
           $("enrollMessage").textContent = "Attendance scanning is paused. Lift any finger from the sensor; registration will start automatically.";
+        } else if (s.status === "retry_wait_clear") {
+          $("enrollTitle").textContent = "Image quality low — retrying";
+          $("enrollMessage").textContent = `Lift your finger completely. Clean and dry it, then place the centre of the finger pad flat on the sensor. Automatic retry ${s.retryCount ?? 1}/3.`;
+          $("enrollMessage").className = "status-message";
         } else if (s.status === "waiting_for_finger") {
           $("enrollTitle").textContent = "Waiting for first fingerprint…";
-          $("enrollMessage").textContent = "Place the registered finger on the sensor.";
+          $("enrollMessage").textContent = "Place the selected finger flat in the centre of the sensor.";
         } else if (s.status === "capturing") {
           $("enrollTitle").textContent = "Capturing fingerprint…";
           $("enrollMessage").textContent = `Sensor step ${s.step} of 15`;
