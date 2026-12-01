@@ -29,7 +29,7 @@
     .panel{background:linear-gradient(150deg,#122219,#0d1913);border:1px solid var(--line);border-radius:17px;box-shadow:var(--shadow);overflow:hidden}
     .panel-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:17px 19px;border-bottom:1px solid var(--line)}.panel-head h3{margin:0;font-size:15px}.panel-head p{margin:3px 0 0;color:var(--muted);font-size:11px}
     .panel-body{padding:18px 19px}
-    .form-grid{display:grid;grid-template-columns:1fr 1.2fr;gap:11px}.field label{display:block;color:#c8d8cd;font-size:12px;font-weight:700;margin-bottom:7px}.field input{width:100%;border:1px solid #304838;background:#09150f;color:var(--text);border-radius:10px;padding:12px 12px;outline:none}.field input:focus{border-color:var(--green);box-shadow:0 0 0 3px #31d17c1b}.field input::placeholder{color:#718578}
+    .form-grid{display:grid;grid-template-columns:1fr 1.2fr;gap:11px}.field label{display:block;color:#c8d8cd;font-size:12px;font-weight:700;margin-bottom:7px}.field input{width:100%;border:1px solid #304838;background:#09150f;color:var(--text);border-radius:10px;padding:12px 12px;outline:none}.field input:focus,.field select:focus{border-color:var(--green);box-shadow:0 0 0 3px #31d17c1b}.field input::placeholder{color:#718578}.field select{width:100%;border:1px solid #304838;background:#09150f;color:var(--text);border-radius:10px;padding:12px 12px;outline:none}
     .form-actions{display:flex;align-items:center;gap:10px;margin-top:14px;flex-wrap:wrap}.hint{font-size:11px;color:var(--muted);margin-top:12px}
     .enroll-status{margin-top:15px;border:1px solid #2a4132;background:#0b1710;border-radius:13px;padding:13px;display:none}.enroll-status.show{display:block}.enroll-top{display:flex;justify-content:space-between;gap:10px;font-size:12px;font-weight:700}.enroll-sub{font-size:11px;color:var(--muted);margin-top:4px}.progress{display:grid;grid-template-columns:repeat(6,1fr);gap:5px;margin-top:12px}.progress span{height:6px;border-radius:10px;background:#263a2d}.progress span.done{background:var(--green)}
     .status-message{font-size:12px;margin-top:10px;color:var(--green2)}.status-message.error{color:#ff9b9b}
@@ -73,7 +73,7 @@
                 <div class="field"><label for="studentName">Student full name</label><input id="studentName" name="name" maxlength="64" placeholder="Enter student name" autocomplete="off" required></div>
               </div>
               <div class="form-actions"><button class="btn primary" id="startEnrollBtn" type="submit">＋ Start fingerprint enrolment</button><button class="btn danger" id="cancelEnrollBtn" type="button" hidden>Cancel enrolment</button><button class="btn" id="retrySaveBtn" type="button" hidden>↻ Retry SD save</button></div>
-              <div class="hint">Use the same clean, dry finger for all six samples. Keep it flat and still while the sensor captures and processes each sample. Lift it fully only after the page says “Lift your finger”. Do not press hard or slide the finger.</div>
+              <div class="hint">Use the same clean, dry finger for all six samples. Keep it flat and still while the sensor captures and processes each sample. Lift it fully only after the page says “Lift your finger”. Use the same student ID to re-register an existing student whose old sensor template is missing.</div>
             </form>
             <div class="enroll-status" id="enrollStatus">
               <div class="enroll-top"><span id="enrollTitle">Waiting for fingerprint…</span><span id="enrollCount">0 / 6</span></div>
@@ -107,6 +107,23 @@
         <section class="panel">
           <div class="panel-head"><div><h3>Registered students</h3><p>Students available for fingerprint matching</p></div><span class="tag" id="studentCountTag">0</span></div>
           <div class="table-wrap"><table style="min-width:300px"><thead><tr><th>Student ID</th><th>Name</th><th>Slot</th></tr></thead><tbody id="studentsBody"><tr><td colspan="3" class="empty">No students registered yet.</td></tr></tbody></table></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div><h3>Recover stored fingerprints</h3><p>Link a fingerprint already saved in the R503 to its student</p></div>
+            <button class="btn subtle" id="refreshTemplatesBtn" type="button">↻ Find unlinked</button>
+          </div>
+          <div class="panel-body">
+            <div class="form-grid">
+              <div class="field"><label for="recoveryStudentId">Student ID / Index number</label><input id="recoveryStudentId" maxlength="32" placeholder="Student ID"></div>
+              <div class="field"><label for="recoveryStudentName">Student full name</label><input id="recoveryStudentName" maxlength="64" placeholder="Student name"></div>
+              <div class="field" style="grid-column:1/-1"><label for="recoverySlot">Unlinked sensor fingerprint slot</label><select id="recoverySlot"><option value="">Press “Find unlinked” first</option></select></div>
+            </div>
+            <div class="form-actions"><button class="btn primary" id="linkTemplateBtn" type="button">Link selected fingerprint to student</button></div>
+            <div class="hint" id="recoveryMessage">This does not enrol a new finger. It connects an already stored R503 template to the correct student record.</div>
+            <div class="notice" id="missingMappings" hidden></div>
+          </div>
         </section>
       </aside>
     </main>
@@ -332,6 +349,78 @@
       const payload = {year:d.getFullYear(),month:d.getMonth()+1,day:d.getDate(),hour:d.getHours(),minute:d.getMinutes(),second:d.getSeconds()};
       try { await api("/api/clock", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)}); toast("Device clock updated from this computer."); await refreshAll(); }
       catch(error) { toast(error.message, true); }
+    });
+
+    async function refreshRecoveryTemplates() {
+      const button = $("refreshTemplatesBtn");
+      button.disabled = true;
+      $("recoveryMessage").textContent = "Checking the R503 fingerprint library…";
+      try {
+        const data = await api("/api/templates/unmapped");
+        const select = $("recoverySlot");
+        select.replaceChildren();
+        const slots = data.unmappedTemplates || [];
+        if (!slots.length) {
+          const option = document.createElement("option");
+          option.value = "";
+          option.textContent = "No unlinked templates found";
+          select.append(option);
+        } else {
+          for (const slot of slots) {
+            const option = document.createElement("option");
+            option.value = String(slot);
+            option.textContent = `Sensor slot ${slot}`;
+            select.append(option);
+          }
+        }
+        const missing = data.missingMappings || [];
+        const warning = $("missingMappings");
+        if (missing.length) {
+          warning.hidden = false;
+          warning.textContent = "SD records whose sensor slots are currently empty: " +
+            missing.map(x => `${x.studentId} (${x.name}) → slot ${x.slot}`).join("; ") +
+            ". Re-register that student using the same ID to restore the missing template.";
+        } else {
+          warning.hidden = true;
+          warning.textContent = "";
+        }
+        $("recoveryMessage").textContent = `${data.sensorTemplateCount} fingerprint template(s) exist in the sensor; ${slots.length} are not linked to a student record.`;
+      } catch (error) {
+        $("recoveryMessage").textContent = error.message;
+        toast(error.message, true);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    $("refreshTemplatesBtn").addEventListener("click", refreshRecoveryTemplates);
+    $("linkTemplateBtn").addEventListener("click", async () => {
+      const studentId = $("recoveryStudentId").value.trim();
+      const name = $("recoveryStudentName").value.trim();
+      const slotValue = $("recoverySlot").value;
+      const slot = Number(slotValue);
+      if (!studentId || !name || !Number.isInteger(slot) || slotValue === "") {
+        toast("Enter student ID, student name, and select an unlinked fingerprint slot.", true);
+        return;
+      }
+      const button = $("linkTemplateBtn");
+      button.disabled = true;
+      try {
+        const result = await api("/api/students/link-template", {
+          method:"POST",
+          headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({studentId,name,slot})
+        });
+        $("recoveryMessage").textContent = `Sensor slot ${result.slot} is now linked to ${studentId} — ${name}.`;
+        toast("Existing fingerprint linked to student.");
+        await refreshAll();
+        await refreshRecoveryTemplates();
+      } catch (error) {
+        $("recoveryMessage").textContent = error.message;
+        toast(error.message, true);
+      } finally {
+        button.disabled = false;
+      }
     });
 
     $("refreshLogsBtn").addEventListener("click", async () => {
